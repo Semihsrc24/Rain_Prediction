@@ -1,19 +1,16 @@
-"""Train, evaluate, and export the RainCast AI 5-Model Ensemble on 15,344 Turkish weather records.
-
-Uses physics-informed meteorological features (src/features.py) derived from
-data/turkey_weather_dataset.csv (6 years across Turkey's 7 climate regions).
-Evaluates with BOTH:
-  1. Strict temporal holdout (Train: 2020-2024 -> Test: unseen year 2025)
-  2. 5-fold stratified cross-validation for threshold tuning & overall metrics
-Then fits the final deployment model on 100% of available data and saves models/rain_model.pkl.
-"""
-
+"""RainCast 21. Tune only on 2020–2024, measure both cohorts on 2025, then refit."""
 from __future__ import annotations
 
 import argparse
 import datetime
 import os
 import sys
+import hashlib
+import json
+import sklearn
+from threadpoolctl import threadpool_limits
+from .coverage21 import DATA, BASE, MODEL, REPORT, ORIGINAL, ADDED, CITY_REGION
+from .archive21 import validate
 
 import joblib
 import numpy as np
@@ -28,13 +25,12 @@ from sklearn.ensemble import (
 from sklearn.metrics import (
     accuracy_score,
     brier_score_loss,
-    classification_report,
     f1_score,
     precision_score,
     recall_score,
     roc_auc_score,
 )
-from sklearn.model_selection import StratifiedKFold, cross_val_predict
+from sklearn.model_selection import LeaveOneGroupOut, cross_val_predict
 from sklearn.neural_network import MLPClassifier
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
@@ -98,14 +94,14 @@ def build_ensemble(random_state: int = 42) -> VotingClassifier:
         max_depth=14,
         min_samples_leaf=4,
         random_state=random_state,
-        n_jobs=-1,
+        n_jobs=2,
     )
     et = ExtraTreesClassifier(
         n_estimators=200,
         max_depth=16,
         min_samples_leaf=3,
         random_state=random_state,
-        n_jobs=-1,
+        n_jobs=2,
     )
     mlp = make_pipeline(
         StandardScaler(),
@@ -146,110 +142,109 @@ def find_best_threshold(y_true: pd.Series, probs: np.ndarray) -> float:
     return best_thresh
 
 
-def train_model(use_mlflow: bool = False) -> dict:
-    csv_path = os.path.join(PROJECT_ROOT, "data", "turkey_weather_dataset.csv")
-    models_dir = os.path.join(PROJECT_ROOT, "models")
-    os.makedirs(models_dir, exist_ok=True)
-    model_path = os.path.join(models_dir, "rain_model.pkl")
+def scores(y, probs, threshold):
+    pred = (probs >= threshold).astype(int)
+    return dict(
+        n=int(len(y)), accuracy=float(accuracy_score(y, pred)),
+        roc_auc=float(roc_auc_score(y, probs)),
+        precision_rain=float(precision_score(y, pred, zero_division=0)),
+        recall_rain=float(recall_score(y, pred, zero_division=0)),
+        f1_rain=float(f1_score(y, pred, zero_division=0)),
+        brier_score=float(brier_score_loss(y, probs)),
+    )
 
-    X, y, years = load_dataset(csv_path)
-    if y.nunique() < 2:
-        raise ValueError("Dataset contains only one target class.")
 
-    # 1) Strict temporal holdout evaluation: Train 2020-2024 -> Test unseen 2025
-    train_mask = years < 2025
-    test_mask = years == 2025
-    temp_model = build_ensemble(random_state=42)
-    temp_model.fit(X[train_mask], y[train_mask])
-    temp_probs = temp_model.predict_proba(X[test_mask])[:, 1]
+def benchmark(path, jobs):
+    """Five folds, one complete year per fold. Never pass 2025 to calibration."""
+    validate(pd.read_csv(path), ORIGINAL if path == BASE else CITY_REGION)
+    X, y, years = load_dataset(str(path))
+    before = years < 2025
+    X0, y0 = X[before], y[before]
+    print(f'{path.name}: validating on five years ({len(y0)} records)', flush=True)
+    with joblib.parallel_config(backend="loky", inner_max_num_threads=1):
+        oof = cross_val_predict(
+            build_ensemble(), X0, y0, groups=years[before],
+            cv=LeaveOneGroupOut(), method='predict_proba', n_jobs=jobs
+        )[:, 1]
+    threshold = find_best_threshold(y0, oof)
+    validation = scores(y0, oof, threshold)
+    print('CV',validation,'threshold',threshold,flush=True)
+    model = build_ensemble().fit(X0, y0)
+    return model, threshold, validation
 
-    # 2) Honest 5-fold stratified out-of-fold evaluation across all 15,344 records
-    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
-    oof_probs = cross_val_predict(
-        build_ensemble(random_state=42),
-        X,
-        y,
-        cv=cv,
-        method="predict_proba",
-        n_jobs=-1,
-    )[:, 1]
 
-    best_threshold = find_best_threshold(y, oof_probs)
-    oof_preds = (oof_probs >= best_threshold).astype(int)
-    temp_preds = (temp_probs >= best_threshold).astype(int)
+def compare(source, X, y, city, threshold):
+    probs = source.predict_proba(X)[:,1]
+    result = {'all_21':scores(y, probs, threshold)}
+    for name, members in [('original_7',ORIGINAL),('added_14',ADDED)]:
+        mask = city.isin(members).to_numpy()
+        result[name] = scores(y[mask], probs[mask], threshold)
+    result['cities'] = {}
+    for name in CITY_REGION:
+        mask = city.eq(name).to_numpy()
+        result['cities'][name] = scores(y[mask],probs[mask],threshold)
+    return result
 
-    metrics = {
-        "accuracy": float(accuracy_score(y, oof_preds)),
-        "roc_auc": float(roc_auc_score(y, oof_probs)),
-        "precision_rain": float(precision_score(y, oof_preds, zero_division=0)),
-        "recall_rain": float(recall_score(y, oof_preds, zero_division=0)),
-        "f1_rain": float(f1_score(y, oof_preds, zero_division=0)),
-        "brier_score": float(brier_score_loss(y, oof_probs)),
-        "temporal_2025_accuracy": float(accuracy_score(y[test_mask], temp_preds)),
-        "temporal_2025_roc_auc": float(roc_auc_score(y[test_mask], temp_probs)),
-        "temporal_2025_f1": float(f1_score(y[test_mask], temp_preds, zero_division=0)),
-        "cv_folds": 5,
-        "total_samples": int(len(X)),
-    }
 
-    # 3) Fit final ensemble on 100% of available historical records
-    final_model = build_ensemble(random_state=42)
-    final_model.fit(X, y)
+def train_model(use_mlflow=False, jobs=3):
+    validate(pd.read_csv(DATA), CITY_REGION)
+    X, y, years = load_dataset(str(DATA))
+    frame = pd.read_csv(DATA)
+    original_rows = frame[frame.city.isin(ORIGINAL)].reset_index(drop=True)
+    pd.testing.assert_frame_equal(pd.read_csv(BASE), original_rows)
+    test = years.eq(2025)
+    comparison = {}
+    for label, path in [('baseline_7',BASE),('expanded_21',DATA)]:
+        model, threshold, val = benchmark(path,jobs)
+        test_results = compare(model, X[test], y[test], frame.loc[test,'city'], threshold)
+        comparison[label] = dict(threshold=threshold, validation=val, test_2025=test_results)
+        print(label,'2025, 21 cities:',test_results['all_21'],flush=True)
+        del model
 
-    rf_imp = final_model.named_estimators_["rf"].feature_importances_
-    et_imp = final_model.named_estimators_["et"].feature_importances_
-    gb_imp = final_model.named_estimators_["gb"].feature_importances_
-    avg_imp = (rf_imp + et_imp + gb_imp) / 3.0
-    importances = {
-        name: round(float(score), 4) for name, score in zip(FEATURE_NAMES, avg_imp)
-    }
-
-    bundle = {
-        "model": final_model,
-        "model_name": "Ensemble (HGB + GB + RF + ET + MLP)",
-        "feature_names": FEATURE_NAMES,
-        "threshold": best_threshold,
-        "metrics": metrics,
-        "feature_importances": importances,
-        "trained_at": datetime.datetime.now().isoformat(timespec="seconds"),
-        "dataset": "turkey_weather_dataset.csv",
-    }
-
-    joblib.dump(bundle, model_path, compress=3)
-
-    print(f"Model                  : {bundle['model_name']}")
-    print(f"5-Fold CV Accuracy     : {metrics['accuracy'] * 100:.2f}%")
-    print(f"5-Fold CV ROC-AUC      : {metrics['roc_auc']:.4f}")
-    print(f"5-Fold CV Rain F1      : {metrics['f1_rain']:.4f}")
-    print(f"5-Fold CV Brier Score  : {metrics['brier_score']:.4f}")
-    print(f"2025 Temporal Accuracy : {metrics['temporal_2025_accuracy'] * 100:.2f}%")
-    print(f"2025 Temporal ROC-AUC  : {metrics['temporal_2025_roc_auc']:.4f}")
-    print(f"Optimal Threshold      : {best_threshold:.3f}")
-    print("\n5-Fold Out-of-Fold Classification Report:\n")
-    print(classification_report(y, oof_preds, target_names=["No Rain", "Rain"], zero_division=0))
-    print(f"Model bundle saved to: {model_path}")
-
+    test_all = test_results['all_21']
+    metrics = {**val, 'cv_folds':5, 'total_samples':len(y),
+               'temporal_2025_accuracy':test_all['accuracy'],
+               'temporal_2025_roc_auc':test_all['roc_auc'],
+               'temporal_2025_f1':test_all['f1_rain']}
+    print('Fitting final 21-city model on all six years',flush=True)
+    final = build_ensemble().fit(X, y)
+    importance = np.mean([final.named_estimators_[k].feature_importances_
+                          for k in ('rf','et','gb')],axis=0)
+    bundle = dict(model=final, model_name='RainCast 21 Ensemble (HGB + GB + RF + ET + MLP)',
+                  feature_names=FEATURE_NAMES, threshold=threshold, metrics=metrics,
+                  feature_importances=dict(zip(FEATURE_NAMES,map(float,importance))),
+                  trained_at=datetime.datetime.now().isoformat(timespec='seconds'),
+                  dataset=DATA.name, cities=list(CITY_REGION), sklearn_version=sklearn.__version__,
+                  dataset_sha256=hashlib.sha256(DATA.read_bytes()).hexdigest())
+    MODEL.parent.mkdir(parents=True,exist_ok=True)
+    REPORT.parent.mkdir(parents=True,exist_ok=True)
+    tmp = MODEL.with_suffix('.pending')
+    joblib.dump(bundle,tmp,compress=3)
+    restored = joblib.load(tmp)
+    np.testing.assert_allclose(final.predict_proba(X.iloc[:25]),restored['model'].predict_proba(X.iloc[:25]))
+    tmp.replace(MODEL)
+    report = dict(data_sha256=bundle['dataset_sha256'],model_sha256=hashlib.sha256(MODEL.read_bytes()).hexdigest(),
+                  sklearn=sklearn.__version__,cities=CITY_REGION,observations=len(y),trained_at=bundle['trained_at'],
+                  method='Five yearly folds on 2020-24 for threshold selection. 2025 held out. Deployment refit on 2020-25.',
+                  **comparison)
+    REPORT.write_text(json.dumps(report,ensure_ascii=False,indent=2,allow_nan=False),encoding='utf-8')
     if use_mlflow:
-        try:
-            import mlflow
-
-            mlruns_dir = os.path.join(PROJECT_ROOT, "mlruns")
-            mlflow.set_tracking_uri(f"file:///{mlruns_dir.replace(os.sep, '/')}")
-            mlflow.set_experiment("RainPrediction Turkey Ensemble")
-            with mlflow.start_run():
-                mlflow.log_param("model_name", bundle["model_name"])
-                mlflow.log_param("threshold", best_threshold)
-                mlflow.log_metrics({k: v for k, v in metrics.items() if isinstance(v, float)})
-                mlflow.log_artifact(model_path)
-            print("Logged run to MLflow.")
-        except ImportError:
-            print("MLflow is not installed; skipping MLflow logging.")
-
+        import mlflow
+        mlflow.set_tracking_uri((DATA.parents[1]/'mlruns').as_uri())
+        mlflow.set_experiment('RainCast 21')
+        with mlflow.start_run():
+            mlflow.log_param('threshold',threshold)
+            mlflow.log_metrics(metrics)
+            mlflow.log_artifact(str(REPORT))
+            mlflow.log_artifact(str(MODEL))
+    print('Saved:',MODEL,REPORT,flush=True)
     return bundle
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Train the RainCast AI Turkey Ensemble model.")
-    parser.add_argument("--mlflow", action="store_true", help="Log experiment metrics to MLflow.")
-    args = parser.parse_args()
-    train_model(use_mlflow=args.mlflow)
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--jobs',type=int,choices=range(1,6),default=3)
+    parser.add_argument('--mlflow',action='store_true')
+    args=parser.parse_args()
+    with threadpool_limits(limits=1,user_api='blas'), threadpool_limits(limits=2,user_api='openmp'):
+        train_model(args.mlflow, args.jobs)

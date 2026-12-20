@@ -1,7 +1,7 @@
 """Exploratory Data Analysis (EDA) & Data Quality Report generator for RainCast AI.
 
 Analyzes both the legacy single-city dataset (data/weather_dataset.csv) and the
-expanded 7-region Turkey dataset (data/turkey_weather_dataset.csv), generates
+expanded 7-region Turkey dataset (data/turkey_weather_21.csv), generates
 docs/EDA_REPORT.md, and renders a dark-themed 4-panel visual chart to
 docs/eda_overview.png using PyQt6 QPainter (no extra plotting dependency needed).
 """
@@ -47,7 +47,7 @@ def analyze_legacy_dataset(path: str) -> dict:
 
 
 def analyze_turkey_dataset(path: str) -> tuple[pd.DataFrame, dict]:
-    """Run comprehensive EDA on data/turkey_weather_dataset.csv."""
+    """Run comprehensive EDA on data/turkey_weather_21.csv."""
     df = pd.read_csv(path)
     df["date_dt"] = pd.to_datetime(df["date"])
     df["Month"] = df["date_dt"].dt.month
@@ -146,7 +146,10 @@ def analyze_turkey_dataset(path: str) -> tuple[pd.DataFrame, dict]:
 def render_eda_chart(summary: dict, output_path: str) -> None:
     """Render a crisp 4-panel dark-themed EDA visual dashboard as PNG."""
     app = QGuiApplication.instance() or QGuiApplication(sys.argv[:1])
-    _ = app
+    if sys.platform == "win32" and app.platformName() == "offscreen":
+        from PyQt6.QtGui import QFontDatabase
+        for file in ("segoeui.ttf", "seguisb.ttf", "segoeuib.ttf"):
+            QFontDatabase.addApplicationFont(os.path.join(os.environ["WINDIR"], "Fonts", file))
 
     width, height = 1400, 860
     img = QImage(width, height, QImage.Format.Format_ARGB32)
@@ -165,7 +168,7 @@ def render_eda_chart(summary: dict, output_path: str) -> None:
     p.setPen(QColor("#94A3B8"))
     p.setFont(QFont("Segoe UI", 11))
     subtitle = (
-        f"Dataset: {summary['clean_rows']:,} daily records across {summary['cities']} Turkish climate regions "
+        f"Dataset: {summary['clean_rows']:,} daily records across {summary['cities']} cities in 7 regions "
         f"({summary['date_min']} to {summary['date_max']})  ·  Missing: {summary['total_missing']}  ·  "
         f"Duplicates: {summary['dup_city_date']}  ·  Rain Rate: {summary['rain_rate_pct']}%"
     )
@@ -184,30 +187,20 @@ def render_eda_chart(summary: dict, output_path: str) -> None:
         return QRectF(x + 20, y + 66, w - 40, h - 84)
 
     # ---- Panel 1 (Top-Left): Rain Rate by Turkish City ----
-    r1 = draw_card(32, 92, 656, 360, "Rain Frequency by Climate Region", "Share of days with precipitation > 0.2 mm (2020–2025)")
-    city_df = summary["city_stats"]
+    r1 = draw_card(32, 92, 656, 360, "Rain Frequency by Region", "Mean across three cities per region, 2020–2025 (> 0.2 mm/day)")
+    city_df = (summary["city_stats"].groupby("region", as_index=False)["rain_rate"]
+               .mean().sort_values("rain_rate", ascending=False))
     row_h = r1.height() / len(city_df)
     max_rate = max(55.0, float(city_df["rain_rate"].max()) + 5.0)
     bar_x = r1.x() + 195
     bar_max_w = r1.width() - 260
 
-    region_short = {
-        "Black Sea": "Black Sea",
-        "Eastern Anatolia": "Eastern",
-        "Marmara": "Marmara",
-        "Central Anatolia": "Central",
-        "Mediterranean": "Med.",
-        "Aegean": "Aegean",
-        "Southeastern Anatolia": "S.East",
-    }
-
     for idx, (_, row) in enumerate(city_df.iterrows()):
         cy = r1.y() + idx * row_h
         p.setPen(QColor("#E2E8F0"))
         p.setFont(QFont("Segoe UI", 10, QFont.Weight.DemiBold))
-        reg_lbl = region_short.get(row["region"], row["region"])
         p.drawText(QRectF(r1.x(), cy, 185, row_h), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                   f"{row['city']} ({reg_lbl})")
+                   str(row["region"]))
 
         # Background bar
         p.setPen(Qt.PenStyle.NoPen)
@@ -226,7 +219,7 @@ def render_eda_chart(summary: dict, output_path: str) -> None:
                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, f"{row['rain_rate']:.1f}%")
 
     # ---- Panel 2 (Top-Right): Seasonality (Monthly Rain Rate) ----
-    r2 = draw_card(712, 92, 656, 360, "Seasonal Pattern — Monthly Rain Rate (%)", "Average share of rainy days by month across Turkey")
+    r2 = draw_card(712, 92, 656, 360, "Seasonal Pattern — Monthly Rain Rate (%)", "Share of rainy days by month across the 21 selected cities")
     monthly = summary["monthly_rain"]
     col_w = r2.width() / 12.0
     chart_h = r2.height() - 34
@@ -312,7 +305,7 @@ def render_eda_chart(summary: dict, output_path: str) -> None:
 
     # 6 Audit KPI Tiles (3x2)
     kpis = [
-        ("Total Observations", f"{summary['clean_rows']:,}", "7 climate regions · 6 yrs", "#38BDF8"),
+        ("Total Observations", f"{summary['clean_rows']:,}", "21 cities · 7 regions · 6 years", "#38BDF8"),
         ("Missing Values", f"{summary['total_missing']}", "100% complete core fields", "#10B981"),
         ("Duplicate Rows", f"{summary['dup_city_date']}", "Unique (city, date) pairs", "#10B981"),
         ("Invalid Temp (Min>Max)", f"{summary['inv_temp']}", "Domain consistency check", "#10B981"),
@@ -350,13 +343,15 @@ def write_eda_markdown(legacy: dict | None, summary: dict, output_path: str) -> 
     lines = [
         "# 📊 Exploratory Data Analysis (EDA) & Data Quality Report",
         "",
+        "Weather data from [Open-Meteo](https://open-meteo.com/en/docs/historical-weather-api) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).",
+        "",
         "![EDA Overview](eda_overview.png)",
         "",
         "## 1. Dataset Overview",
         "",
-        f"- **Primary Dataset:** `data/turkey_weather_dataset.csv`",
+        f"- **Primary Dataset:** `data/turkey_weather_21.csv`",
         f"- **Records:** `{summary['clean_rows']:,}` daily meteorological observations",
-        f"- **Geographic Coverage:** `{summary['cities']}` cities representing all 7 climate regions of Turkey",
+        f"- **Geographic Coverage:** `{summary['cities']}` cities representing all 7 geographical regions of Türkiye",
         f"- **Time Span:** `{summary['date_min']}` → `{summary['date_max']}` (6 full years)",
         f"- **Target Definition:** Binary rain classification (`Precipitation > 0.2 mm` → `1`, else `0`)",
         f"- **Class Balance:** `{summary['no_rain_count']:,}` No Rain (`{100 - summary['rain_rate_pct']:.2f}%`) vs `{summary['rain_count']:,}` Rain (`{summary['rain_rate_pct']:.2f}%`)",
@@ -391,7 +386,7 @@ def write_eda_markdown(legacy: dict | None, summary: dict, output_path: str) -> 
         lines.extend(
             [
                 "",
-                "Switching to `data/turkey_weather_dataset.csv` expanded sample size by **10×** and replaced raw surface pressure with **Mean Sea-Level Pressure (`pressure_msl`)** for elevation-invariant forecasting across all 81 provinces.",
+                "The 21-city dataset uses mean sea-level pressure (`pressure_msl`) for consistency across elevations.",
                 "",
             ]
         )
@@ -412,7 +407,7 @@ def write_eda_markdown(legacy: dict | None, summary: dict, output_path: str) -> 
     lines.extend(
         [
             "",
-            "> **Note on IQR Outliers:** Meteorological extremes (e.g., storm gusts, deep low-pressure fronts, and heavy precipitation spikes) are genuine weather events rather than sensor errors, so they are intentionally retained for training.",
+            "> **Note on IQR Outliers:** Values outside the IQR fences are flagged for review and retained in the dataset.",
             "",
             "## 4. Regional Climate Breakdown (7 Regions of Turkey)",
             "",
@@ -460,7 +455,7 @@ def write_eda_markdown(legacy: dict | None, summary: dict, output_path: str) -> 
 
 def run_eda() -> dict:
     legacy_path = os.path.join(PROJECT_ROOT, "data", "weather_dataset.csv")
-    turkey_path = os.path.join(PROJECT_ROOT, "data", "turkey_weather_dataset.csv")
+    turkey_path = os.path.join(PROJECT_ROOT, "data", "turkey_weather_21.csv")
 
     legacy = analyze_legacy_dataset(legacy_path) if os.path.exists(legacy_path) else None
     _, summary = analyze_turkey_dataset(turkey_path)

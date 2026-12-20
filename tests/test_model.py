@@ -11,8 +11,8 @@ from src.features import FEATURE_NAMES, build_single_feature_row
 from src.train_model import find_best_threshold, load_dataset
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-MODEL_PATH = os.path.join(PROJECT_ROOT, "models", "rain_model.pkl")
-DATASET_PATH = os.path.join(PROJECT_ROOT, "data", "turkey_weather_dataset.csv")
+MODEL_PATH = os.path.join(PROJECT_ROOT, "models", "rain_model_21.pkl")
+DATASET_PATH = os.path.join(PROJECT_ROOT, "data", "turkey_weather_21.csv")
 
 
 class TestRainModel(unittest.TestCase):
@@ -25,7 +25,7 @@ class TestRainModel(unittest.TestCase):
         X, y, years = load_dataset(DATASET_PATH)
         self.assertEqual(len(X), len(y))
         self.assertEqual(len(X), len(years))
-        self.assertGreaterEqual(len(X), 15000)
+        self.assertEqual(len(X), 46032)
         self.assertEqual(list(X.columns), FEATURE_NAMES)
         self.assertEqual(set(y.unique()), {0, 1})
         self.assertFalse(X.isna().any().any())

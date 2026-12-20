@@ -5,7 +5,7 @@ import sys
 import unittest
 from unittest.mock import patch
 
-os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtWidgets import QApplication, QDialogButtonBox
 
@@ -27,7 +27,7 @@ class TestWeatherAppUI(unittest.TestCase):
         self.assertIsNotNone(self.win.model)
         self.assertTrue(self.win.prob_big_label.text().endswith("%"))
         self.assertIn("Ensemble", self.win.model_meta_lbl.text())
-        self.assertIn("15,344", self.win.model_meta_lbl.text())
+        self.assertIn("46,032", self.win.model_meta_lbl.text())
         # Derived physics indicators populated immediately on startup
         self.assertNotEqual(self.win.metric_labels["dew_point"].text(), "—")
         self.assertNotEqual(self.win.metric_labels["storm_index"].text(), "—")

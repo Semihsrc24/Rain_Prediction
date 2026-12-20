@@ -1,2 +1,5 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Keep the dataset byte-for-byte consistent with the training report on Windows.
+data/turkey_weather_21.csv text eol=lf

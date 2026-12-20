@@ -876,7 +876,7 @@ class TurkeyMapPage(QWidget):
 class WeatherApp(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Rain Prediction — Machine Learning Forecast")
+        self.setWindowTitle("RainCast AI — 21-City Model")
         self.resize(1220, 750)
         self.setMinimumSize(1040, 660)
         self.setStyleSheet(STYLESHEET)
@@ -899,7 +899,7 @@ class WeatherApp(QWidget):
 
     # ---- Model Loading ----
     def _load_model(self) -> None:
-        model_path = os.path.join(PROJECT_ROOT, "models", "rain_model.pkl")
+        model_path = os.path.join(PROJECT_ROOT, "models", "rain_model_21.pkl")
         if os.path.exists(model_path):
             loaded = joblib.load(model_path)
             if isinstance(loaded, dict) and "model" in loaded:
@@ -943,7 +943,7 @@ class WeatherApp(QWidget):
         brand_box.setSpacing(0)
         title = QLabel("🌧️  Rain Prediction ML")
         title.setObjectName("AppTitle")
-        sub = QLabel("General Atmospheric Rain Probability Model · 5-Model Ensemble")
+        sub = QLabel("Rain probability · 21 training cities · 81 live locations")
         sub.setObjectName("AppSubtitle")
         brand_box.addWidget(title)
         brand_box.addWidget(sub)
@@ -1078,7 +1078,7 @@ class WeatherApp(QWidget):
             auc = self.model_metrics.get("roc_auc", 0)
             total = self.model_metrics.get("total_samples", 0)
             meta_txt = (
-                f"Ensemble (5 models) · Acc {acc:.1f}% · ROC-AUC {auc:.2f} · {total:,} records"
+                f"Ensemble · 5-fold CV {acc:.1f}% · AUC {auc:.3f} · {total:,} records"
             )
         elif self.model is not None:
             meta_txt = f"Model: {self.model_name} loaded"
@@ -1264,7 +1264,7 @@ class WeatherApp(QWidget):
     def predict_manual(self) -> None:
         if self.model is None:
             self.verdict_label.setText("Model Not Loaded")
-            self.insight_label.setText("Run `python -m src.train_model` to generate models/rain_model.pkl.")
+            self.insight_label.setText("Run `python -m src.train_model` to generate models/rain_model_21.pkl.")
             return
 
         max_t = self.spinboxes["Max_Temperature"].value()
